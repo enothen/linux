@@ -22,6 +22,7 @@ static DEFINE_MUTEX(mlx5_data_direct_mutex);
 
 struct mlx5_data_direct_registration {
 	char vuid[MLX5_ST_SZ_BYTES(array1024_auto) + 1];
+	char asic_uuid[MLX5_DATA_DIRECT_ASIC_UUID_LEN + 1];
 	struct list_head list;
 	struct blocking_notifier_head users;
 	struct mlx5_data_direct dd;
@@ -80,6 +81,50 @@ static int mlx5_data_direct_vpd_get_vuid(struct mlx5_data_direct_dev *dev)
 end:
 	kfree(vpd_data);
 	return ret;
+}
+
+/*
+ * On multi-ASIC boards the VUID may identify the board rather than the ASIC,
+ * so several mlx5 functions and Data Direct devices can share one VUID. The
+ * VPD V3 keyword identifies the ASIC and is shared by that ASIC's PF and Data
+ * Direct functions. VFs are paired through their PF's VPD.
+ */
+static void mlx5_data_direct_get_asic_uuid(struct pci_dev *pdev, char *uuid)
+{
+	unsigned int vpd_size, kw_len;
+	u8 *vpd_data;
+	int start;
+
+	pdev = pci_physfn(pdev);
+	vpd_data = pci_vpd_alloc(pdev, &vpd_size);
+	if (IS_ERR(vpd_data)) {
+		pci_dbg(pdev, "Unable to read VPD for ASIC identifier, err=%pe\n",
+			vpd_data);
+		return;
+	}
+
+	start = pci_vpd_find_ro_info_keyword(vpd_data, vpd_size, "V3", &kw_len);
+	if (start >= 0 && kw_len == MLX5_DATA_DIRECT_ASIC_UUID_LEN)
+		memcpy(uuid, vpd_data + start, MLX5_DATA_DIRECT_ASIC_UUID_LEN);
+
+	kfree(vpd_data);
+}
+
+static bool
+mlx5_data_direct_matches(const struct mlx5_data_direct_dev *dev,
+			 const struct mlx5_data_direct_registration *reg)
+{
+	if (strcmp(dev->vuid, reg->vuid))
+		return false;
+
+	/* Do not fall back to a board-wide match if only one side has V3 */
+	if (dev->asic_uuid[0] || reg->asic_uuid[0])
+		return dev->asic_uuid[0] && reg->asic_uuid[0] &&
+		       !memcmp(dev->asic_uuid, reg->asic_uuid,
+			       MLX5_DATA_DIRECT_ASIC_UUID_LEN);
+
+	/* Neither side exposes V3: keep the VUID-only behavior */
+	return true;
 }
 
 static void mlx5_data_direct_shutdown(struct pci_dev *pdev)
@@ -221,6 +266,7 @@ int mlx5_data_direct_init(struct mlx5_core_dev *mdev)
 		return -EINVAL;
 	}
 
+	mlx5_data_direct_get_asic_uuid(mdev->pdev, reg->asic_uuid);
 	mdev->data_direct = &reg->dd;
 
 	err = mlx5_data_direct_create_resources(mdev);
@@ -229,7 +275,7 @@ int mlx5_data_direct_init(struct mlx5_core_dev *mdev)
 
 	mutex_lock(&mlx5_data_direct_mutex);
 	list_for_each_entry(dev, &mlx5_data_direct_dev_list, list) {
-		if (strcmp(dev->vuid, reg->vuid) == 0) {
+		if (mlx5_data_direct_matches(dev, reg)) {
 			mlx5_data_direct_bind(reg, dev);
 			break;
 		}
@@ -303,7 +349,7 @@ static void mlx5_data_direct_dev_reg(struct mlx5_data_direct_dev *dev)
 
 	mutex_lock(&mlx5_data_direct_mutex);
 	list_for_each_entry(reg, &mlx5_data_direct_reg_list, list) {
-		if (strcmp(dev->vuid, reg->vuid) == 0)
+		if (mlx5_data_direct_matches(dev, reg))
 			mlx5_data_direct_bind(reg, dev);
 	}
 
@@ -322,7 +368,7 @@ static void mlx5_data_direct_dev_unreg(struct mlx5_data_direct_dev *dev)
 	/* Prevent any further affiliations */
 	list_del(&dev->list);
 	list_for_each_entry(reg, &mlx5_data_direct_reg_list, list) {
-		if (strcmp(dev->vuid, reg->vuid) == 0)
+		if (mlx5_data_direct_matches(dev, reg))
 			mlx5_data_direct_do_unbind(reg);
 	}
 	mutex_unlock(&mlx5_data_direct_mutex);
@@ -361,6 +407,7 @@ static int mlx5_data_direct_probe(struct pci_dev *pdev, const struct pci_device_
 	if (err)
 		goto err_disable;
 
+	mlx5_data_direct_get_asic_uuid(pdev, dev->asic_uuid);
 	mlx5_data_direct_dev_reg(dev);
 	return 0;
 

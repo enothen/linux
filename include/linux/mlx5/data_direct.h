@@ -18,10 +18,13 @@ enum mlx5_data_direct_event {
 	MLX5_DATA_DIRECT_UNBIND,
 };
 
+#define MLX5_DATA_DIRECT_ASIC_UUID_LEN 32
+
 struct mlx5_data_direct_dev {
 	struct device *device;
 	struct pci_dev *pdev;
 	char *vuid;
+	char asic_uuid[MLX5_DATA_DIRECT_ASIC_UUID_LEN + 1];
 	struct list_head list;
 };
 
